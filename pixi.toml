@@ -15,7 +15,7 @@ version = "0.1.0"
 # Julia toolchain just duplicated depots and channel state next to everyone's
 # global juliaup.
 #   pixi run -e py julia --project=.              # the Python interface
-#   pixi run -e train python examples/training/…  # + torch training stack
+#   pixi run -e train python -m blobboards_seg.train …  # + torch training stack (predetector)
 # Dropped 2026-07: poppler (Julia uses the Poppler_jll artifact), gh (dev
 # tool), explicit openssl pin (transitive); cmake/eigen/compilers (P3P is
 # native in VGC ≥0.3.2, RVG no longer hard-deps PoseLib, and VGC ships a
@@ -47,6 +47,12 @@ pytorch-metric-learning = ">=2.9.0, <3"
 onnxscript = ">=0.6.2, <0.7"
 onnx = ">=1.20.1, <2"
 tensorboard = ">=2.20.0, <3"
+# The board predetector (python/blobboards_seg): segmentation model zoo, the
+# torchvision LR-ASPP baseline, and onnxruntime to check the ONNX export.
+torchvision = ">=0.25, <1"
+segmentation-models-pytorch = ">=0.5, <1"
+timm = ">=1.0.15, <2"
+onnxruntime = ">=1.23, <2"
 
 [environments]
 default = { solve-group = "default" }

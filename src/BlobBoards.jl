@@ -234,6 +234,7 @@ include("track_trace.jl")  # TrackFrameRecord/TrackTrace — capture/replay reco
 include("track.jl")        # track_boards — temporal board tracking
 include("annotate.jl")     # annotate_blobs — GT-labeled patches from board detection
 include("training.jl") # TrainingData struct and builders from annotations
+include("segmentation.jl")   # .seg.h5 sidecar (predetector training data) + its review page
 include("extensions.jl")   # what each package extension needs; the fallbacks of the functions whose methods live there
 include("authoring/Authoring.jl")   # board authoring: blob_board, rebuild_board, render_board, the PDF/X-4 writer
 """

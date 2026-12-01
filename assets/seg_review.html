@@ -1,0 +1,410 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Board Mask Review</title>
+<!-- Written by BlobBoards.write_seg_review. Self-contained: open from disk. -->
+<style>
+  :root {
+    --bg: #15171a; --panel: #1f2226; --fg: #e6e6e6; --muted: #9aa0a6; --line: #33373c;
+    --accept: #3fb950; --reject: #f85149; --missed: #d29922; --fixed: #39c5cf; --focus: #58a6ff;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+  header { position: sticky; top: 0; z-index: 2; background: var(--panel); border-bottom: 1px solid var(--line);
+           padding: 8px 16px; display: flex; flex-wrap: wrap; gap: 12px; align-items: center; }
+  header h1 { font-size: 15px; margin: 0 8px 0 0; }
+  header select, header button, header label { font: inherit; color: var(--fg); background: var(--bg);
+           border: 1px solid var(--line); border-radius: 4px; padding: 3px 8px; }
+  header button { cursor: pointer; }
+  .stats span { margin-right: 10px; }
+  .keys { color: var(--muted); font-size: 12px; width: 100%; }
+  .keys b { color: var(--fg); font-weight: 600; }
+  #mode { font-weight: 600; padding: 2px 8px; border-radius: 4px; display: none; }
+  body.editing #mode { display: inline; background: #0e3b40; color: var(--fixed); }
+  main { padding: 12px 16px; }
+  #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 10px; }
+  #grid.single { grid-template-columns: 1fr; max-width: 1500px; margin: 0 auto; }
+  .card { background: var(--panel); border: 2px solid var(--line); border-radius: 6px; overflow: hidden; cursor: pointer; }
+  .card.cur { border-color: var(--focus); }
+  .card.accept { border-color: var(--accept); }
+  .card.reject { border-color: var(--reject); }
+  .card.missed { border-color: var(--missed); }
+  .card.fixed { border-color: var(--fixed); }
+  .card.cur.accept, .card.cur.reject, .card.cur.missed, .card.cur.fixed { outline: 2px solid var(--focus); outline-offset: -5px; }
+  .view { position: relative; width: 100%; background: #000; overflow: hidden; }
+  .view .layer { position: absolute; inset: 0; transform-origin: 0 0; }
+  .view img, .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #grid.single .view img { image-rendering: pixelated; }
+  #zoom { color: var(--muted); font-size: 12px; }
+  .view img.mask { image-rendering: pixelated; }
+  body.editing .view canvas { cursor: crosshair; }
+  .hide-ov .view img.mask { display: none; }
+  .meta { padding: 4px 8px; font-size: 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .meta .key { font-family: ui-monospace, monospace; }
+  .tag { background: #2d3136; border-radius: 3px; padding: 0 5px; color: var(--muted); }
+  .tag.hot { color: #ffb4a8; }
+  .tag.ann { color: var(--fixed); }
+  .verdict { margin-left: auto; font-weight: 600; text-transform: uppercase; font-size: 11px; }
+  .verdict.accept { color: var(--accept); } .verdict.reject { color: var(--reject); }
+  .verdict.missed { color: var(--missed); } .verdict.fixed { color: var(--fixed); }
+  #pager { margin: 12px 0; display: flex; gap: 8px; align-items: center; justify-content: center; }
+  #pager button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 3px 10px; cursor: pointer; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Board mask review</h1>
+  <select id="media"><option value="">all media</option></select>
+  <select id="filter">
+    <option value="all">all frames</option>
+    <option value="todo">unreviewed</option>
+    <option value="flagged">suspicious only</option>
+    <option value="accept">accepted</option>
+    <option value="reject">rejected</option>
+    <option value="missed">missed board</option>
+    <option value="fixed">annotated (fixed)</option>
+  </select>
+  <select id="order">
+    <option value="suspicion">by suspicion</option>
+    <option value="time">by media / frame</option>
+  </select>
+  <button id="export" title="Download review.json">Export review.json</button>
+  <label>Import <input id="import" type="file" accept=".json" style="width: 12em"></label>
+  <span class="stats" id="stats"></span>
+  <span id="mode"></span>
+  <span class="keys">
+    <b>review</b> a accept · r reject · m missed · u clear · A accept page · space overlay · j/k next/prev · g grid/single
+    &nbsp;|&nbsp; <b>annotate</b> e edit mode · click 4 corners of a missed board (shift-click: free polygon, Enter closes) ·
+    t board/ignore · drag a corner to move it · Backspace undo point · x delete polygon under cursor (or last) ·
+    c copy previous frame's polygons · Esc cancel
+    &nbsp;|&nbsp; <b>zoom</b> (single view) wheel zoom · right/middle-drag pan (left-drag when not editing) · 0 reset
+  </span>
+  <span id="zoom"></span>
+</header>
+<main>
+  <div id="grid"></div>
+  <div id="pager"><button id="prev">◀ page</button><span id="pageinfo"></span><button id="next">page ▶</button></div>
+</main>
+<script id="index" type="application/json">__SEG_REVIEW_INDEX__</script>
+<script>
+"use strict";
+const INDEX = JSON.parse(document.getElementById("index").textContent);
+const MEDIA = Object.fromEntries(INDEX.media.map(m => [m.name, m]));
+const STORE = "bb-seg-review:" + INDEX.media.map(m => m.file + "/" + m.name).join("|");
+// review.json v2: { version: 2, verdicts: {key: verdict}, polygons: {key: [{cls, pts: [[fx, fy], ...]}]} }
+// Points are image fractions in [0, 1] (0 = left/top EDGE of the frame), so they
+// are independent of the thumbnail and of the sidecar's stored resolution.
+let verdicts = {}, polygons = {};
+function loadReview(obj) {
+  if (obj && obj.version === 2) return [obj.verdicts || {}, obj.polygons || {}];
+  return [obj || {}, {}];                      // v1: a flat {key: verdict} map
+}
+try { [verdicts, polygons] = loadReview(JSON.parse(localStorage.getItem(STORE) || "{}")); } catch (e) {}
+const reviewJson = () => ({ version: 2, verdicts, polygons });
+const save = () => { try { localStorage.setItem(STORE, JSON.stringify(reviewJson())); } catch (e) {} };
+
+const PAGE = 60;
+let page = 0, cur = 0, single = false, overlay = true, shown = [];
+let editing = false, draftCls = "board", draft = [], drag = null, hover = null, live = null; // live = {cv, e, layer}
+// Zoom/pan of the single view: the image layer is CSS-transformed by
+// translate(pan) scale(zoom); the canvas stays untransformed and draws through
+// the same map, so lines keep their width and points are inverted exactly.
+let zoom = 1, pan = [0, 0], panning = null;
+// The frame being annotated stays listed even after it stops matching the
+// filter (e.g. "missed" -> "fixed"), until you move away from it.
+let pinned = null;
+const $ = id => document.getElementById(id);
+for (const m of INDEX.media) {
+  const o = document.createElement("option"); o.value = m.name; o.textContent = m.name; $("media").appendChild(o);
+}
+const BYMEDIA = {};
+for (const e of INDEX.frames) (BYMEDIA[e.media] ||= []).push(e);
+for (const xs of Object.values(BYMEDIA)) xs.sort((a, b) => a.frame_idx - b.frame_idx);
+
+function selection() {
+  const media = $("media").value, filter = $("filter").value;
+  const keep = e => e.key === pinned;
+  let xs = INDEX.frames.filter(e => keep(e) || !media || e.media === media);
+  if (filter === "todo") xs = xs.filter(e => keep(e) || !verdicts[e.key]);
+  else if (filter === "flagged") xs = xs.filter(e => keep(e) || e.suspicion > 0);
+  else if (filter !== "all") xs = xs.filter(e => keep(e) || verdicts[e.key] === filter);
+  if ($("order").value === "time") xs = xs.slice().sort((a, b) => a.media.localeCompare(b.media) || a.frame_idx - b.frame_idx);
+  return xs;
+}
+
+const POLY_STYLE = { board: ["#39c5cf", "rgba(57,197,207,0.30)"], ignore: ["#f85149", "rgba(248,81,73,0.25)"] };
+
+function draw(cv, e) {
+  const r = cv.getBoundingClientRect();
+  cv.width = Math.max(1, Math.round(r.width * devicePixelRatio));
+  cv.height = Math.max(1, Math.round(r.height * devicePixelRatio));
+  const ctx = cv.getContext("2d"), m = MEDIA[e.media], dpr = devicePixelRatio;
+  const isLive = live && live.e === e, z = isLive ? zoom : 1, P = isLive ? pan : [0, 0];
+  // Image-fraction (x, y) -> canvas pixels: x * W + offset, through the zoom.
+  const W = cv.width * z, H = cv.height * z;
+  ctx.setTransform(1, 0, 0, 1, P[0] * dpr, P[1] * dpr);
+  ctx.font = `${Math.round(11 * dpr)}px system-ui`;
+  const label = (txt, x, y, col) => {
+    const tx = x + 2, ty = y - 4;
+    ctx.lineWidth = 3 * dpr; ctx.strokeStyle = "#000"; ctx.strokeText(txt, tx, ty);
+    ctx.fillStyle = col; ctx.fillText(txt, tx, ty);
+  };
+  if (overlay) for (const b of e.boards) {             // tracked boards (projected blob boxes)
+    const col = m.colors[b.k - 1] || "#fff";
+    if (b.quad.length !== 4) continue;
+    ctx.lineWidth = Math.max(1.5, 2 * dpr); ctx.strokeStyle = col; ctx.beginPath();
+    b.quad.forEach(([x, y], i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, x * W, y * H));
+    ctx.closePath(); ctx.stroke();
+    label(`${m.uids[b.k - 1].slice(0, 8)} · ${b.n_inliers} inl`, b.quad[0][0] * W, b.quad[0][1] * H, col);
+  }
+  for (const p of polygons[e.key] || []) {               // manual annotations (always shown)
+    const [stroke, fill] = POLY_STYLE[p.cls];
+    ctx.beginPath();
+    p.pts.forEach(([x, y], i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, x * W, y * H));
+    ctx.closePath(); ctx.fillStyle = fill; ctx.fill();
+    ctx.lineWidth = 2 * dpr; ctx.strokeStyle = stroke; ctx.stroke();
+    if (editing && live && live.e === e) for (const [x, y] of p.pts) {
+      ctx.fillStyle = stroke; ctx.fillRect(x * W - 4 * dpr, y * H - 4 * dpr, 8 * dpr, 8 * dpr);
+    }
+    label(p.cls === "board" ? "manual board" : "ignore", p.pts[0][0] * W, p.pts[0][1] * H, stroke);
+  }
+  if (live && live.e === e && draft.length) {           // the polygon being drawn
+    const [stroke] = POLY_STYLE[draftCls];
+    ctx.lineWidth = 2 * dpr; ctx.strokeStyle = stroke; ctx.setLineDash([6 * dpr, 4 * dpr]); ctx.beginPath();
+    draft.forEach(([x, y], i) => (i ? ctx.lineTo : ctx.moveTo).call(ctx, x * W, y * H));
+    if (hover) ctx.lineTo(hover[0] * W, hover[1] * H);
+    ctx.stroke(); ctx.setLineDash([]);
+    for (const [x, y] of draft) { ctx.fillStyle = stroke; ctx.fillRect(x * W - 3 * dpr, y * H - 3 * dpr, 6 * dpr, 6 * dpr); }
+  }
+}
+
+function card(e, i) {
+  const d = document.createElement("div");
+  d.className = "card" + (verdicts[e.key] ? " " + verdicts[e.key] : "") + (i === cur ? " cur" : "");
+  const v = document.createElement("div"); v.className = "view"; v.style.aspectRatio = e.aspect;
+  const isLive = single && i === cur;
+  const layer = document.createElement("div"); layer.className = "layer";
+  const im = document.createElement("img"); im.src = isLive && e.full ? e.full : e.thumb; im.alt = e.key;
+  const mk = document.createElement("img"); mk.src = e.mask; mk.className = "mask"; mk.alt = "";
+  const cv = document.createElement("canvas");
+  layer.append(im, mk);
+  v.append(layer, cv);
+  const meta = document.createElement("div"); meta.className = "meta";
+  const m = MEDIA[e.media], np = (polygons[e.key] || []).length;
+  meta.innerHTML = `<span class="key">${e.media} #${e.frame_idx} (video ${e.video_frame})</span>` +
+    `<span class="tag">${e.boards.length} board${e.boards.length === 1 ? "" : "s"}</span>` +
+    `<span class="tag">s=${e.suspicion.toFixed(1)}</span>` +
+    e.flags.map(f => `<span class="tag hot">${f}</span>`).join("") +
+    (np ? `<span class="tag ann">${np} polygon${np === 1 ? "" : "s"}</span>` : "") +
+    `<span class="verdict ${verdicts[e.key] || ""}">${verdicts[e.key] || ""}</span>`;
+  meta.title = m ? m.source : "";
+  d.append(v, meta);
+  if (isLive) { live = { cv, e, layer }; attachEditor(cv, e); }
+  else d.onclick = () => { cur = i; render(); };
+  requestAnimationFrame(() => { if (isLive) applyView(); draw(cv, e); });   // after layout: the view needs its size
+  return d;
+}
+
+// ---- annotation editor (single view, edit mode) ----
+const frac = (cv, ev) => {
+  const r = cv.getBoundingClientRect();
+  return [(ev.clientX - r.left - pan[0]) / (r.width * zoom), (ev.clientY - r.top - pan[1]) / (r.height * zoom)];
+};
+function clampPan() {
+  if (!live) return;
+  const r = live.cv.getBoundingClientRect();
+  if (!r.width) return;
+  pan = [Math.min(0, Math.max(r.width * (1 - zoom), pan[0])), Math.min(0, Math.max(r.height * (1 - zoom), pan[1]))];
+}
+function applyView() {
+  if (!live) return;
+  clampPan();
+  live.layer.style.transform = `translate(${pan[0]}px, ${pan[1]}px) scale(${zoom})`;
+  $("zoom").textContent = single ? `zoom ${zoom.toFixed(1)}×` : "";
+}
+function zoomAt(cv, cx, cy, factor) {
+  const r = cv.getBoundingClientRect(), sx = cx - r.left, sy = cy - r.top;
+  const z = Math.min(16, Math.max(1, zoom * factor));
+  pan = [sx - (sx - pan[0]) * z / zoom, sy - (sy - pan[1]) * z / zoom];
+  zoom = z; applyView(); draw(cv, live.e);
+}
+const clamp01 = ([x, y]) => [Math.min(1, Math.max(0, x)), Math.min(1, Math.max(0, y))];
+function nearVertex(cv, e, p) {
+  const r = cv.getBoundingClientRect(), tol = 9;
+  for (const [pi, poly] of (polygons[e.key] || []).entries())
+    for (const [vi, q] of poly.pts.entries())
+      if (Math.hypot((q[0] - p[0]) * r.width * zoom, (q[1] - p[1]) * r.height * zoom) < tol) return [pi, vi];
+  return null;
+}
+function inside(pts, [x, y]) {
+  let c = false;
+  for (let i = 0, j = pts.length - 1; i < pts.length; j = i++) {
+    const [xi, yi] = pts[i], [xj, yj] = pts[j];
+    if ((yi > y) !== (yj > y) && x < (xj - xi) * (y - yi) / (yj - yi) + xi) c = !c;
+  }
+  return c;
+}
+function commitDraft(e) {
+  if (draft.length < 3) return;
+  (polygons[e.key] ||= []).push({ cls: draftCls, pts: draft.map(clamp01) });
+  draft = [];
+  if (draftCls === "board" || !verdicts[e.key] || verdicts[e.key] === "missed") verdicts[e.key] = "fixed";
+  save(); render();
+}
+function attachEditor(cv, e) {
+  cv.oncontextmenu = ev => ev.preventDefault();
+  cv.onwheel = ev => { ev.preventDefault(); zoomAt(cv, ev.clientX, ev.clientY, Math.exp(-ev.deltaY * 0.0015)); };
+  cv.onpointerdown = ev => {
+    if (ev.button === 1 || ev.button === 2 || (!editing && ev.button === 0)) {   // pan
+      ev.preventDefault();
+      panning = [ev.clientX, ev.clientY, pan[0], pan[1]];
+      cv.setPointerCapture(ev.pointerId);
+      return;
+    }
+    if (!editing) return;
+    ev.preventDefault();
+    pinned = e.key;
+    const p = frac(cv, ev), hit = nearVertex(cv, e, p);
+    if (hit && !draft.length) { drag = hit; cv.setPointerCapture(ev.pointerId); return; }
+    draft.push(p);
+    if (draft.length === 4 && !ev.shiftKey) commitDraft(e); else draw(cv, e);
+  };
+  cv.onpointermove = ev => {
+    if (panning) {
+      pan = [panning[2] + ev.clientX - panning[0], panning[3] + ev.clientY - panning[1]];
+      applyView(); draw(cv, e); return;
+    }
+    if (!editing) return;
+    const p = frac(cv, ev);
+    if (drag) { polygons[e.key][drag[0]].pts[drag[1]] = clamp01(p); draw(cv, e); }
+    else if (draft.length) { hover = p; draw(cv, e); }
+    cv.dataset.hover = JSON.stringify(p);
+  };
+  cv.onpointerup = () => { panning = null; if (drag) { drag = null; save(); } };
+}
+function deletePolygon(e) {
+  const ps = polygons[e.key]; if (!ps || !ps.length) return;
+  pinned = e.key;
+  const h = live && live.cv.dataset.hover ? JSON.parse(live.cv.dataset.hover) : null;
+  let k = ps.length - 1;
+  if (h) for (let i = ps.length - 1; i >= 0; i--) if (inside(ps[i].pts, h)) { k = i; break; }
+  ps.splice(k, 1);
+  if (!ps.length) { delete polygons[e.key]; if (verdicts[e.key] === "fixed") delete verdicts[e.key]; }
+  save(); render();
+}
+function copyPrevious(e) {
+  const xs = BYMEDIA[e.media], i = xs.findIndex(x => x.key === e.key);
+  for (let j = i - 1; j >= 0; j--) {
+    const src = polygons[xs[j].key];
+    if (src && src.length) {
+      pinned = e.key;
+      polygons[e.key] = (polygons[e.key] || []).concat(src.map(p => ({ cls: p.cls, pts: p.pts.map(q => q.slice()) })));
+      if (src.some(p => p.cls === "board")) verdicts[e.key] = "fixed";
+      save(); render(); return;
+    }
+  }
+}
+
+function render(scroll) {
+  shown = selection();
+  const pages = Math.max(1, Math.ceil(shown.length / PAGE));
+  page = Math.min(page, pages - 1);
+  cur = Math.min(Math.max(cur, 0), Math.max(0, shown.length - 1));
+  if (single) page = Math.floor(cur / PAGE);
+  live = null;
+  const grid = $("grid");
+  grid.className = single ? "single" : "";
+  document.body.classList.toggle("hide-ov", !overlay);
+  document.body.classList.toggle("editing", editing);
+  $("mode").textContent = `EDIT · next polygon: ${draftCls}`;
+  grid.replaceChildren();
+  const lo = page * PAGE, hi = Math.min(shown.length, lo + PAGE);
+  if (single) { if (shown.length) grid.append(card(shown[cur], cur)); }
+  else for (let i = lo; i < hi; i++) grid.append(card(shown[i], i));
+  $("pageinfo").textContent = single ? `${shown.length ? cur + 1 : 0} / ${shown.length}` : `page ${page + 1} / ${pages} (${shown.length} frames)`;
+  const n = INDEX.frames.length, c = { accept: 0, reject: 0, missed: 0, fixed: 0 };
+  for (const e of INDEX.frames) if (verdicts[e.key]) c[verdicts[e.key]]++;
+  $("stats").innerHTML = `<span>${n} frames</span><span style="color:var(--accept)">${c.accept} accepted</span>` +
+    `<span style="color:var(--reject)">${c.reject} rejected</span><span style="color:var(--missed)">${c.missed} missed</span>` +
+    `<span style="color:var(--fixed)">${c.fixed} fixed</span>` +
+    `<span>${n - c.accept - c.reject - c.missed - c.fixed} todo</span>`;
+  if (scroll) { const el = grid.querySelector(".cur"); if (el) el.scrollIntoView({ block: "nearest" }); }
+}
+
+function setVerdict(v) {
+  const e = shown[cur]; if (!e) return;
+  pinned = null;
+  if (v) verdicts[e.key] = v; else delete verdicts[e.key];
+  save();
+  // Under a filter the frame may leave the list: stay at the same position, else advance.
+  const before = shown.length; shown = selection();
+  if (shown.length === before) cur++;
+  if (!single && cur >= (page + 1) * PAGE) page++;
+  render(true);
+}
+function move(d) {
+  draft = []; hover = null;
+  if (pinned) {
+    // Leaving the pinned frame: it may drop out of the list, shifting the rest.
+    const key = pinned; pinned = null;
+    const before = shown.length; shown = selection();
+    if (shown.length < before && d > 0) d -= 1;
+    if (!shown.some(x => x.key === key) && d === 0) { render(true); return; }
+  }
+  cur = Math.min(Math.max(cur + d, 0), shown.length - 1);
+  if (!single && cur >= (page + 1) * PAGE) page++;
+  if (!single && cur < page * PAGE) page--;
+  render(true);
+}
+
+document.addEventListener("keydown", ev => {
+  if (ev.target.tagName === "INPUT" || ev.target.tagName === "SELECT" || ev.metaKey || ev.ctrlKey) return;
+  const k = ev.key, e = shown[cur];
+  if (k === "e") { editing = !editing; if (editing) single = true; draft = []; render(true); }
+  else if (editing && k === "Enter") { if (e) commitDraft(e); }
+  else if (editing && k === "Escape") { draft = []; hover = null; render(); }
+  else if (editing && k === "Backspace") { draft.pop(); render(); }
+  else if (editing && k === "t") { draftCls = draftCls === "board" ? "ignore" : "board"; render(); }
+  else if (editing && k === "x") { if (e) deletePolygon(e); }
+  else if (editing && k === "c") { if (e) copyPrevious(e); }
+  else if (k === "a") setVerdict("accept");
+  else if (k === "r") setVerdict("reject");
+  else if (k === "m") setVerdict("missed");
+  else if (k === "u") setVerdict(null);
+  else if (k === "A") {   // accept every unreviewed frame of the visible page
+    const lo = single ? cur : page * PAGE, hi = single ? cur + 1 : Math.min(shown.length, lo + PAGE);
+    for (let i = lo; i < hi; i++) if (!verdicts[shown[i].key]) verdicts[shown[i].key] = "accept";
+    save(); render();
+  }
+  else if (k === " ") { overlay = !overlay; render(); }
+  else if (k === "0") { zoom = 1; pan = [0, 0]; render(); }
+  else if ((k === "+" || k === "=") && live) { const r = live.cv.getBoundingClientRect(); zoomAt(live.cv, r.left + r.width / 2, r.top + r.height / 2, 1.5); }
+  else if (k === "-" && live) { const r = live.cv.getBoundingClientRect(); zoomAt(live.cv, r.left + r.width / 2, r.top + r.height / 2, 1 / 1.5); }
+  else if (k === "j" || k === "ArrowRight" || k === "ArrowDown") move(1);
+  else if (k === "k" || k === "ArrowLeft" || k === "ArrowUp") move(-1);
+  else if (k === "g") { single = !single; if (!single) { editing = false; pinned = null; } render(true); }
+  else return;
+  ev.preventDefault();
+});
+$("prev").onclick = () => single ? move(-1) : (page = Math.max(0, page - 1), cur = page * PAGE, render());
+$("next").onclick = () => single ? move(1) : (page++, cur = page * PAGE, render());
+for (const id of ["media", "filter", "order"]) $(id).onchange = () => { page = 0; cur = 0; render(); };
+$("export").onclick = () => {
+  const blob = new Blob([JSON.stringify(reviewJson(), null, 1)], { type: "application/json" });
+  const a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = "review.json"; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+};
+$("import").onchange = async ev => {
+  const f = ev.target.files[0]; if (!f) return;
+  try {
+    const [v, p] = loadReview(JSON.parse(await f.text()));
+    Object.assign(verdicts, v); Object.assign(polygons, p); save(); render();
+  } catch (e) { alert("not a review.json: " + e); }
+};
+window.addEventListener("resize", () => render());
+render();
+</script>
+</body>
+</html>

@@ -289,6 +289,21 @@ _n_untracked(::Nothing) = 0
 _n_untracked(u::AbstractVector) = length(u)
 _n_untracked(u::NamedTuple) = length(u.patch)
 
+# A blob centre as a fraction of its image: `c` is (x = col, y = row), `img_size`
+# is `size(img)` = (rows, cols), so x divides by the width and y by the height.
+# (Until 2026-12 each axis was divided by the other's extent.)
+_normalized_coords(c, img_size::NTuple{2, Integer}) =
+    SVector{2, Float32}(strip_or_bare(px, c[1]) / img_size[2], strip_or_bare(px, c[2]) / img_size[1])
+
+# Stack normalized centres into a 2×M Float32 matrix (one dataset write).
+function _stack_coords(coords)
+    out = Matrix{Float32}(undef, 2, length(coords))
+    for (i, c) in enumerate(coords)
+        out[1, i] = c[1]; out[2, i] = c[2]
+    end
+    return out
+end
+
 _write_untracked!(sg, ::Nothing, _) = nothing
 
 # Stack a vector of P×P patches into a P×P×M dataset.
@@ -301,12 +316,6 @@ function _write_untracked!(sg, untracked::AbstractVector, untracked_frame_ids)
     P = size(first(untracked), 1)
     ug = HDF5.create_group(sg, "untracked")
     _stack_patches!(ug, "patches", untracked, P)
-    if hasproperty(untracked, :coords)
-        ug["coords"] = Array{Float32}(undef, 2, length(untracked.coords))
-        for i in 1:length(untracked.coords)
-            ug["coords"][:, i] = untracked.coords[i]
-        end
-    end
     isnothing(untracked_frame_ids) || (ug["frame_id"] = Int32.(untracked_frame_ids))
     return
 end
@@ -320,12 +329,7 @@ function _write_untracked!(sg, untracked::NamedTuple, _)
     ug = HDF5.create_group(sg, "untracked")
     _stack_patches!(ug, "patches", untracked.patch, P)
     _stack_patches!(ug, "masks", untracked.mask, P)
-    if hasproperty(untracked, :coords)
-    ug["coords"] = Array{Float32}(undef, 2, length(untracked.coords))
-        for i in 1:length(untracked.coords)
-            ug["coords"][:, i] = untracked.coords[i]
-        end
-    end
+    hasproperty(untracked, :coords) && (ug["coords"] = _stack_coords(untracked.coords))
     return
 end
 
@@ -642,6 +646,15 @@ them wide to process everything:
   task above. Set `false` to write synchronously on the GPU thread (no overlap) —
   for `-t 1` / memory-constrained runs.
 - `output_dir="."`, `output_name="tracks"`: output `\$output_name.tracks` location
+- `segmentation=true`: also write the predetector's training data, the sidecar
+  `\$output_name.seg.h5` next to the `.tracks` file — per media item every
+  sampled frame (unaugmented, grayscale UInt8, long side ≤ `seg_max_side=1024`
+  px) and a label map of where each board's blobs are (0 background, `k` the
+  k-th board id, see [`save_segmentation`](@ref)), plus a per-frame review
+  priority. Resumes by media item; a media item whose `.tracks` sequences are
+  already written but whose sidecar record is not is tracked again for it.
+- `review_dir=nothing`: when set, write the manual-review page for the sidecar
+  there once the run finishes ([`write_seg_review`](@ref)).
 - `backend=default_device()`: compute backend for adapt/canonicalize/describe
   (`CUDABackend()` when CUDA is loaded, otherwise `KA.CPU()`)
 """
@@ -675,6 +688,9 @@ function build_tracks_for_sequences(
         output_dir::AbstractString = ".",
         output_name::AbstractString = "tracks",
         debug_dir::Union{Nothing, AbstractString} = nothing,
+        segmentation::Bool = true,
+        seg_max_side::Integer = 1024,
+        review_dir::Union{Nothing, AbstractString} = nothing,
         backend = default_device(),
     )
     _check_model_file(
@@ -707,6 +723,9 @@ function build_tracks_for_sequences(
         end
         println("Resuming: $(length(existing_seqs)) sequence(s) already present in $output_path")
     end
+    # The segmentation sidecar resumes the same way, by media item.
+    seg_path = joinpath(output_dir, "$output_name.seg.h5")
+    existing_seg = segmentation ? _seg_media_names(seg_path) : Set{String}()
 
     # --- Async writer: a single background task owns the output file and does
     # every HDF5 write. zlib compression is single-threaded and leaves the GPU
@@ -718,27 +737,33 @@ function build_tracks_for_sequences(
     # overlap slack) — anchor galleries are large, so keep it small.
     # `async_writer=false` writes synchronously on the GPU thread (no overlap) —
     # an escape hatch for `-t 1` / memory-tight runs and the writer A/B. ---
-    write_ch = async_writer ?
-        Channel{Tuple{String, Dict{Int32, Dict{String, Vector}}, Any, Bool, Any}}(writer_buffer) : nothing
+    # The queue carries write JOBS (closures): the `.tracks` sequences and the
+    # segmentation sidecar's media records share the one writer task.
+    write_ch = async_writer ? Channel{Function}(writer_buffer) : nothing
     writer = async_writer ? (
             Threads.@spawn try
-                for (name, seq, confusers, is_anchor, frame_geometry) in write_ch
-                    save_tracks(
-                        output_path, seq; sequence_name = name, untracked = confusers,
-                        patch_type, scale, is_anchor, frame_geometry
-                    )
-            end
-        catch e
+                for job in write_ch
+                    job()
+                end
+            catch e
                 close(write_ch, e)   # unblock a producer waiting on put! with the error
                 rethrow()
-        end
+            end
         ) : nothing
     sink = async_writer ?
         (
             (name, seq, confusers, is_anchor, frame_geometry = nothing) ->
-            put!(write_ch, (name, seq, confusers, is_anchor, frame_geometry))
+            put!(
+                write_ch, () -> save_tracks(
+                    output_path, seq; sequence_name = name, untracked = confusers,
+                    patch_type, scale, is_anchor, frame_geometry
+                )
+            )
         ) :
         _default_sink(output_path, patch_type, scale)
+    seg_sink = !segmentation ? nothing :
+        async_writer ? (seg -> put!(write_ch, () -> save_segmentation(seg_path, seg))) :
+        (seg -> save_segmentation(seg_path, seg))
 
     # --- Run summary: inputs, config, output target ---
     printstyled("build_tracks_for_sequences\n"; bold = true, color = :cyan)
@@ -748,6 +773,7 @@ function build_tracks_for_sequences(
     println("  patch/scale: $patch_type @ s$scale  (backend=$(nameof(typeof(backend))))")
     println("  writer:      $(async_writer ? "async (buffer=$writer_buffer)" : "sync")")
     println("  output:      $output_path")
+    segmentation && println("  seg sidecar: $seg_path (max side $seg_max_side px)")
     isnothing(debug_dir) || println("  debug_dir:   $debug_dir")
     isempty(existing_seqs) || println("  resuming:    $(length(existing_seqs)) sequence(s) already present")
     t_start = time()
@@ -788,7 +814,8 @@ function build_tracks_for_sequences(
                 uid for uid in keys(board_by_uid)
                     if "$(media_name)_$uid" ∉ existing_seqs
             ]
-            if isempty(todo_uids)
+            need_seg = segmentation && media_name ∉ existing_seg
+            if isempty(todo_uids) && !need_seg
                 println(
                     "[$media_idx/$(length(media))] $(basename(media_path)): " *
                         "all boards already processed; skipping."
@@ -798,17 +825,27 @@ function build_tracks_for_sequences(
 
             printstyled(
                 "[$media_idx/$(length(media))] $(basename(media_path)): " *
-                    "$(length(todo_uids)) board(s) to track\n"; bold = true, color = :green
+                    "$(length(todo_uids)) board(s) to track" *
+                    (need_seg ? " + segmentation" : "") * "\n"; bold = true, color = :green
             )
             t_media = time()
 
+            # The sidecar labels EVERY board of the run, so when it is still to be
+            # written all boards are tracked; sequences already in the `.tracks`
+            # file are then dropped at the sink rather than written twice.
+            run_uids = need_seg ? collect(keys(board_by_uid)) : todo_uids
+            media_sink = need_seg ?
+                ((name, rest...) -> name in existing_seqs ? nothing : sink(name, rest...)) : sink
             build_absolute_tracks(
-                Dict(uid => board_by_uid[uid] for uid in todo_uids),
+                Dict(uid => board_by_uid[uid] for uid in run_uids),
                 model,
                 media_path;
-                board_feature_dict = Dict(uid => board_feature_dict[uid] for uid in todo_uids),
-                board_bundles = Dict(uid => board_bundles[uid] for uid in todo_uids),
-                sink,
+                board_feature_dict = Dict(uid => board_feature_dict[uid] for uid in run_uids),
+                board_bundles = Dict(uid => board_bundles[uid] for uid in run_uids),
+                sink = media_sink,
+                on_segmentation = need_seg ? seg_sink : nothing,
+                seg_max_side,
+                extract = !isempty(todo_uids),
                 n_frames,
                 stride,
                 iou_threshold,
@@ -864,6 +901,16 @@ function build_tracks_for_sequences(
         if write_ch !== nothing && writer !== nothing
             isopen(write_ch) && close(write_ch)
             wait(writer)
+        end
+    end
+    # The review page reads the finished sidecar, so it is written after the
+    # writer has drained.
+    if review_dir !== nothing
+        if isfile(seg_path)
+            html = write_seg_review(review_dir, seg_path)
+            println("Review page → $html")
+        else
+            @warn "no segmentation sidecar at $seg_path; review page not written"
         end
     end
     return output_path
@@ -1685,7 +1732,7 @@ function save_board_anchors(
             "patch" => Any[patches[i]],
             "mask" => Any[masks[i]],
             "affine_shape" => Any[SMatrix{2, 2, Float64}(1.0I)],
-            "coords" => Any[centroid(board.canvas_frames[i]) ./ img_size]
+            "coords" => Any[_normalized_coords(centroid(board.canvas_frames[i]), img_size)]
         )
     end
     sink(board.uid, anchors, nothing, true)
@@ -1734,7 +1781,10 @@ sequence as `(name, tracks, confusers, is_anchor)`; the default writes it
 synchronously. `on_view_stats`, when given, receives this media item's
 viewing-angle records once, as `on_view_stats(stats::Vector{ViewAngleStat})`
 (sorted by `(uid, frame_idx)`) — the driver collects them into its run-wide
-chart.
+chart. `on_segmentation`, when given, receives this media item's segmentation
+sidecar record once (see [`save_segmentation`](@ref); `seg_max_side` caps its
+frame size), and `extract = false` stops after it, before any patch is
+extracted.
 """
 function build_absolute_tracks(
         boards,
@@ -1763,6 +1813,9 @@ function build_absolute_tracks(
         output_name::AbstractString = "tracks",
         debug_dir::Union{Nothing, AbstractString} = nothing,
         on_view_stats = nothing,
+        on_segmentation = nothing,
+        seg_max_side::Integer = 1024,
+        extract::Bool = true,
         backend = default_device(),
     )
     _validate_patch_type(patch_type)
@@ -1857,8 +1910,6 @@ function build_absolute_tracks(
     println("  ($(basename(video_path))) read $(length(frames_all)) frame(s)")
     isempty(frames_all) && return output_path
 
-    img_size = size(frames_all[1])
-
     # Detect + track every board across the sampled frames. Capping detections
     # keeps the GPU descriptor-match GEMM (all boards × all detections) in memory
     # on high-resolution footage.
@@ -1891,6 +1942,22 @@ function build_absolute_tracks(
             push!(get!(() -> Tuple{String, Any}[], frame_dets, det.frame), (uid, det))
         end
     end
+
+    # Segmentation sidecar record: every sampled frame (detections or not), the
+    # UNaugmented pixels and a label map of where each board's blobs are. Built
+    # before the patch loop, which augments frames in place of the originals.
+    if on_segmentation !== nothing
+        on_segmentation(
+            _segmentation_media(
+                frames_all, frame_dets, boards;
+                media_path = video_path, stride = _media_stride(video_path; n_frames, stride),
+                max_side = seg_max_side, min_inliers,
+            )
+        )
+    end
+    # `extract = false`: the driver needs only the sidecar (every `.tracks`
+    # sequence of this media item is already written).
+    extract || return output_path
 
     # Per-board accumulators (tracks + confusers), persisting across frames. One
     # entry per board that has ≥1 quality-gated detection. Tracks hold only
@@ -2076,7 +2143,7 @@ function build_absolute_tracks(
                     )
                 )
                 push!(t["affine_shape"], extracted.affine_shapes[p.idx_j])
-                push!(t["coords"], centroid(extracted.frames[p.idx_j]) ./ img_size)
+                push!(t["coords"], _normalized_coords(centroid(extracted.frames[p.idx_j]), size(frame_aug)))
                 push!(t["frame_id"], frame_idx)
                 push!(tracked, p.idx_j)
             end
@@ -2094,7 +2161,7 @@ function build_absolute_tracks(
                 (untracked_js = untracked_js[randperm(length(untracked_js))[1:n_ut]])
             for j in untracked_js
                 push!(st.ut_patch, extracted.patches[j])
-                push!(st.ut_coords, centroid(extracted.frames[j]) ./ img_size)
+                push!(st.ut_coords, _normalized_coords(centroid(extracted.frames[j]), size(frame_aug)))
                 push!(st.ut_mask, Float32.(extracted.inframe[j]))  # confuser: in-frame only
             end
             println(

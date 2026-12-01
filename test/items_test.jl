@@ -183,6 +183,10 @@ end
     include("suites/boards.jl")
 end
 
+@testitem "segmentation sidecar" begin
+    include("suites/seg_sidecar.jl")
+end
+
 @testitem "board design resolver" begin
     using CairoMakie                      # BlobBoardsAuthoringExt: `blob_board`
     using Libtiff_jll                     # BlobBoardsTiffExt: `format = "tiff"`

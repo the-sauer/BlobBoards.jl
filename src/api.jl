@@ -161,6 +161,7 @@ public RulerOrientation, hruler, vruler, RulerTick, RulerSpec
 public build_tracks_for_sequences, build_absolute_tracks
 public merge_track_files, load_board_gallery, collect_media, save_board_anchors
 public save_tracks                         # one sequence into a `.tracks` file (the default sink's writer)
+public save_segmentation, write_seg_review # the predetector's `.seg.h5` sidecar and its manual-review page
 public symmetric_iou_match
 # Chart methods land via BlobBoardsMakieExt; `save_view_angle_figure` needs a
 # backend that writes files (CairoMakie for headless runs).

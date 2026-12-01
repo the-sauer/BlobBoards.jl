@@ -7,6 +7,10 @@ VIDEO_DIR against every board `.json` in BOARD_DIR, writing one `.tracks` file
 (auto-suffixed `_<patch_type>_s<scale>`) plus per-patch board∩in-frame masks and
 a per-sequence `is_anchor` flag.
 
+Unless `--no-seg`, also writes the predetector's training data
+`<output-name>_<patch_type>_s<scale>.seg.h5`: every sampled frame (unaugmented)
+with a label map of the boards' blob regions — see TRACKS_FORMAT.md.
+
 Also writes `<output-name>_view_angles.png` next to it: average detections per
 board binned by viewing obliquity, with recall and per-bin support. Recompute it
 later with `view_angle_profile(path)` + `save_view_angle_figure`.
@@ -43,6 +47,10 @@ Options (flag value):
                             plus a per-media viewing-angle chart
   --uncap                   large-GPU mode: no detection / pixel / confuser caps
   --no-anchors              skip writing per-board GT anchor sequences
+  --no-seg                  skip the predetector sidecar <output-name>.seg.h5
+  --seg-max-side     N      long side of the sidecar's frames (default 1024)
+  --review-dir       DIR    write the manual mask-review page here (review.html;
+                            open it in a browser, export review.json)
   --cpu                     use the CPU backend (default: CUDA)
 
 Example:
@@ -70,7 +78,7 @@ function parse_args(argv)
     opts = Dict{String,String}()
     flags = Set{String}()
     i = 1
-    boolflags = ("--no-anchors", "--cpu", "--uncap")
+    boolflags = ("--no-anchors", "--cpu", "--uncap", "--no-seg")
     while i <= length(argv)
         a = argv[i]
         if startswith(a, "--")
@@ -137,6 +145,8 @@ kw = (;
     supersample     = something(optint("--supersample"), 1),
     p_perspective   = optreal("--p-perspective", 0.5),
     write_anchors   = !("--no-anchors" in flags),
+    segmentation    = !("--no-seg" in flags),
+    seg_max_side    = something(optint("--seg-max-side"), 1024),
     output_dir      = get(opts, "--output-dir", "."),
     output_name     = get(opts, "--output-name", "tracks"),
     backend,
@@ -152,6 +162,7 @@ else
     optint("--max-image-pixels")
 end
 debug_dir = get(opts, "--debug-dir", nothing)
+review_dir = get(opts, "--review-dir", nothing)
 
 @info "build_tracks: $video_dir × $board_dir → $(kw.output_name) [$(kw.patch_type)@$(kw.scale)]" *
       (uncap ? " (uncapped)" : "")
@@ -163,5 +174,6 @@ out = build_tracks_for_sequences(board_dir, model_path, video_dir;
     (mip === :native ? (; max_image_pixels = nothing) :
      mip === nothing ? NamedTuple() : (; max_image_pixels = mip))...,
     (debug_dir === nothing ? NamedTuple() : (; debug_dir))...,
+    (review_dir === nothing ? NamedTuple() : (; review_dir))...,
 )
 @info "Done → $out"
